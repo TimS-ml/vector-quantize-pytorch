@@ -11,7 +11,7 @@ from typing import List, Tuple
 import torch
 import torch.nn as nn
 from torch.nn import Module
-from torch import tensor, Tensor, int32
+from torch import tensor, Tensor, int32, tanh, atanh, clamp
 from torch.amp import autocast
 
 import einx
@@ -19,26 +19,21 @@ from einops import rearrange, pack, unpack
 
 import random
 
-# ===================================
-# Helper Functions
-# ===================================
+# helper functions
 
 def exists(v):
-    """Check if a value is not None"""
     return v is not None
 
 def default(*args):
-    """Return first non-None argument"""
     for arg in args:
         if exists(arg):
             return arg
     return None
 
+def identity(t):
+    return t
+
 def maybe(fn):
-    """
-    Decorator that makes a function return None if input is None,
-    otherwise applies the function normally.
-    """
     @wraps(fn)
     def inner(x, *args, **kwargs):
         if not exists(x):
@@ -47,73 +42,26 @@ def maybe(fn):
     return inner
 
 def pack_one(t, pattern):
-    """Pack a single tensor using einops pattern"""
     return pack([t], pattern)
 
 def unpack_one(t, ps, pattern):
-    """Unpack a single tensor using einops pattern"""
     return unpack(t, ps, pattern)[0]
 
-# ===================================
-# Tensor Helpers with Straight-Through Estimators
-# ===================================
+# tensor helpers
 
 def round_ste(z):
-    """
-    Round with straight-through gradients.
-    Forward: rounds to nearest integer
-    Backward: passes gradients through unchanged
-    """
+    """ round with straight through gradients. """
     zhat = z.round()
     return z + (zhat - z).detach()
 
 def floor_ste(z):
-    """
-    Floor with straight-through gradients.
-    Forward: rounds down to integer
-    Backward: passes gradients through unchanged
-    """
+    """ floor with straight through gradients. """
     zhat = z.floor()
     return z + (zhat - z).detach()
 
-# ===================================
-# Finite Scalar Quantization (FSQ)
-# ===================================
+# main class
 
 class FSQ(Module):
-    """
-    Finite Scalar Quantization (FSQ) from https://arxiv.org/abs/2309.15505
-
-    FSQ is a simpler alternative to VQ-VAE that quantizes each dimension independently
-    to a finite set of scalar values. Unlike LFQ which uses binary {-1, 1}, FSQ
-    allows different numbers of levels per dimension.
-
-    Key Features:
-    - No learned codebook (like LFQ)
-    - No auxiliary losses required (no entropy loss needed)
-    - Each dimension quantized independently to L levels
-    - Codebook size = product of all levels
-    - More flexible than LFQ (different levels per dimension)
-
-    Example:
-        levels = [8, 5, 5, 5] gives codebook size = 8 * 5 * 5 * 5 = 1000
-        First dimension: 8 quantization levels
-        Other dimensions: 5 quantization levels each
-
-    Args:
-        levels: list/tuple of integers specifying quantization levels per dimension
-        dim: input/output feature dimension (default: inferred from levels)
-        num_codebooks: number of codebooks for product quantization
-        keep_num_codebooks_dim: whether to keep codebook dimension in output
-        scale: optional scaling factor for codes
-        allowed_dtypes: dtypes that don't require casting for quantization
-        channel_first: whether input is channel-first format
-        projection_has_bias: whether projections have bias
-        return_indices: whether to return codebook indices
-        force_quantization_f32: force quantization step to float32
-        preserve_symmetry: use symmetry-preserving quantization (https://arxiv.org/abs/2411.19842)
-        noise_dropout: probability of adding noise during training (for regularization)
-    """
     def __init__(
         self,
         levels: list[int] | tuple[int, ...],
@@ -128,8 +76,12 @@ class FSQ(Module):
         force_quantization_f32 = True,
         preserve_symmetry = False,
         noise_dropout = 0.,
+        bound_hard_clamp = False,                   # for residual fsq, if input is pre-softclamped to the right range
+        orthogonal_rotation = False                 # increase codebook utilization. ensure levels are symmetric! https://arxiv.org/abs/2307.13304v2
     ):
         super().__init__()
+
+        assert not (any([l == 2 for l in levels]) and not preserve_symmetry), 'turn on `preserve_symmetry` for using any levels == 2, or use a greater level'
 
         if isinstance(levels, tuple):
             levels = list(levels)
@@ -142,6 +94,7 @@ class FSQ(Module):
 
         self.scale = scale
 
+        assert not (noise_dropout > 0 and not preserve_symmetry)
         self.preserve_symmetry = preserve_symmetry
         self.noise_dropout = noise_dropout
 
@@ -176,44 +129,68 @@ class FSQ(Module):
         self.allowed_dtypes = allowed_dtypes
         self.force_quantization_f32 = force_quantization_f32
 
-    def bound(self, z, eps = 1e-3):
+        # allow for a hard clamp
+
+        self.bound_hard_clamp = bound_hard_clamp
+
+        self.orthogonal_rotation = orthogonal_rotation
+
+        if orthogonal_rotation:
+            is_symmetric = len(set(levels)) == 1
+            if not is_symmetric:
+                print('orthogonal_rotation is not recommended for FSQ with asymmetric levels (i.e. where the number of bins differ across dimensions)')
+
+            orthogonal_rot = torch.empty(codebook_dim, codebook_dim)
+            nn.init.orthogonal_(orthogonal_rot)
+            self.register_buffer('orthogonal_rot', orthogonal_rot)
+
+    def bound(self, z, eps = 1e-3, hard_clamp = False):
         """ Bound `z`, an array of shape (..., d). """
+        maybe_tanh = tanh if not hard_clamp else partial(clamp, min = -1., max = 1.)
+        maybe_atanh = atanh if not hard_clamp else identity
+
         half_l = (self._levels - 1) * (1 + eps) / 2
         offset = torch.where(self._levels % 2 == 0, 0.5, 0.0)
-        shift = (offset / half_l).atanh()
-        bounded_z = (z + shift).tanh() * half_l - offset
+        shift = maybe_atanh(offset / half_l)
+        bounded_z = maybe_tanh(z + shift) * half_l - offset
         half_width = self._levels // 2
         return round_ste(bounded_z) / half_width
 
     # symmetry-preserving and noise-approximated quantization, section 3.2 in https://arxiv.org/abs/2411.19842
-    
-    def symmetry_preserving_bound(self, z):
+
+    def symmetry_preserving_bound(self, z, hard_clamp = False):
         """ QL(x) = 2 / (L - 1) * [(L - 1) * (tanh(x) + 1) / 2 + 0.5] - 1 """
+        maybe_tanh = tanh if not hard_clamp else partial(clamp, min = -1., max = 1.)
+
         levels_minus_1 = (self._levels - 1)
         scale = 2. / levels_minus_1
-        bracket = (levels_minus_1 * (z.tanh() + 1) / 2.) + 0.5
+        bracket = (levels_minus_1 * (maybe_tanh(z) + 1) / 2.) + 0.5
         bracket = floor_ste(bracket)
         return scale * bracket - 1.
 
     def quantize(self, z):
         """ Quantizes z, returns quantized zhat, same shape as z. """
 
-        shape, device, noise_dropout, preserve_symmetry = z.shape[0], z.device, self.noise_dropout, self.preserve_symmetry
+        shape, device, preserve_symmetry = z.shape[0], z.device, self.preserve_symmetry
         bound_fn = self.symmetry_preserving_bound if preserve_symmetry else self.bound
 
-        bounded_z = bound_fn(z)
+        return bound_fn(z, hard_clamp = self.bound_hard_clamp)
 
-        # determine where to add a random offset elementwise
-        # if using noise dropout
+    def maybe_apply_noise(self, bounded_z):
+        noise_dropout = self.noise_dropout
 
         if not self.training or noise_dropout == 0.:
             return bounded_z
 
-        offset_mask = torch.bernoulli(torch.full_like(bounded_z, noise_dropout)).bool()
+        # determine where to add a random offset elementwise
+        # if using noise dropout
+
+        offset_mask = torch.full_like(bounded_z, noise_dropout).bernoulli_().bool()
         offset = torch.rand_like(bounded_z) - 0.5
+
         bounded_z = torch.where(offset_mask, bounded_z + offset, bounded_z)
 
-        return bounded_z
+        return bounded_z.clamp(-1., 1.)
 
     def _scale_and_shift(self, zhat_normalized):
         if self.preserve_symmetry:
@@ -221,7 +198,7 @@ class FSQ(Module):
 
         half_width = self._levels // 2
         return (zhat_normalized * half_width) + half_width
-    
+
     def _scale_and_shift_inverse(self, zhat):
         if self.preserve_symmetry:
             return zhat * (2. / (self._levels - 1)) - 1.
@@ -253,6 +230,9 @@ class FSQ(Module):
         is_img_or_video = indices.ndim >= (3 + int(self.keep_num_codebooks_dim))
 
         codes = self._indices_to_codes(indices)
+
+        if self.orthogonal_rotation:
+            codes = codes @ self.orthogonal_rot.t()
 
         if self.keep_num_codebooks_dim:
             codes = rearrange(codes, '... c d -> ... (c d)')
@@ -288,6 +268,9 @@ class FSQ(Module):
 
         z = rearrange(z, 'b n (c d) -> b n c d', c = self.num_codebooks)
 
+        if self.orthogonal_rotation:
+            z = z @ self.orthogonal_rot
+
         # whether to force quantization step to be full precision or not
 
         force_f32 = self.force_quantization_f32
@@ -307,6 +290,11 @@ class FSQ(Module):
 
             if self.return_indices:
                 indices = self.codes_to_indices(codes)
+
+            codes = self.maybe_apply_noise(codes)
+
+            if self.orthogonal_rotation:
+                codes = codes @ self.orthogonal_rot.t()
 
             codes = rearrange(codes, 'b n c d -> b n (c d)')
 

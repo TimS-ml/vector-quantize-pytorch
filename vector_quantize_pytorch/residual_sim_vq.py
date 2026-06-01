@@ -1,10 +1,3 @@
-"""
-Residual SimVQ - Applies simplified vector quantization in residual manner.
-
-This module implements residual vector quantization using SimVQ (Simplified Vector Quantization),
-progressively refining representations through hierarchical quantization layers.
-"""
-
 from __future__ import annotations
 
 import random
@@ -92,7 +85,7 @@ class ResidualSimVQ(Module):
     @property
     def codebook_size(self):
         return first(self.layers).codebook_size
-    
+
     @property
     def codebook_dim(self):
         return first(self.layers).codebook_dim

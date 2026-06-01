@@ -1,6 +1,3 @@
-"""
-Tests for README examples - Validates that code examples in README work correctly.
-"""
 import torch
 import pytest
 
@@ -77,11 +74,13 @@ def test_vq_mask():
 @pytest.mark.parametrize('implicit_neural_codebook, use_cosine_sim', ((True, False), (False, True), (False, False)))
 @pytest.mark.parametrize('train', (True, False))
 @pytest.mark.parametrize('shared_codebook', (True, False))
+@pytest.mark.parametrize('quant_grad_frac', (0., 0.1))
 def test_residual_vq(
     implicit_neural_codebook,
     use_cosine_sim,
     train,
-    shared_codebook
+    shared_codebook,
+    quant_grad_frac
 ):
     from vector_quantize_pytorch import ResidualVQ
 
@@ -91,7 +90,8 @@ def test_residual_vq(
         codebook_size = 128,
         implicit_neural_codebook = implicit_neural_codebook,
         use_cosine_sim = use_cosine_sim,
-        shared_codebook = shared_codebook
+        shared_codebook = shared_codebook,
+        quant_grad_frac = quant_grad_frac
     )
 
     x = torch.randn(1, 256, 32)
@@ -233,7 +233,8 @@ def test_directional_reparam():
     vq = VectorQuantize(
         dim = 256,
         codebook_size = 512,                # codebook size
-        directional_reparam = True
+        directional_reparam = True,
+        threshold_ema_dead_code = 2
     )
 
     x = torch.randn(1, 1024, 256).requires_grad_()
@@ -244,19 +245,22 @@ def test_directional_reparam():
         dim = 256,
         num_quantizers = 8,
         codebook_size = 128,
-        directional_reparam = True
+        directional_reparam = True,
+        threshold_ema_dead_code = 2
     )
 
     quantized, indices, _ = rq(x)
 
 @pytest.mark.parametrize('preserve_symmetry', (True, False))
+@pytest.mark.parametrize('bound_hard_clamp', (True, False))
 def test_fsq(
-    preserve_symmetry
+    preserve_symmetry,
+    bound_hard_clamp
 ):
     from vector_quantize_pytorch import FSQ
 
     levels = [8,5,5,5] # see 4.1 and A.4.1 in the paper
-    quantizer = FSQ(levels, preserve_symmetry = preserve_symmetry)
+    quantizer = FSQ(levels, preserve_symmetry = preserve_symmetry, bound_hard_clamp = bound_hard_clamp)
 
     x = torch.randn(1, 1024, 4) # 4 since there are 4 levels
     xhat, indices = quantizer(x)
@@ -385,7 +389,7 @@ def test_latent_q():
     quantizer = LatentQuantize(
         levels = [5, 5, 8],      # number of levels per codebook dimension
         dim = 16,                   # input dim
-        commitment_loss_weight=0.1,  
+        commitment_loss_weight=0.1,
         quantization_loss_weight=0.1,
     )
 
@@ -486,3 +490,71 @@ def test_accum_ema_update():
     _ = vq(x)
 
     assert not torch.allclose(codebook_before, vq.codebook, atol = 1e-6)
+
+def test_vq_3d():
+    from vector_quantize_pytorch import VectorQuantize
+
+    quantizer = VectorQuantize(
+        dim = 64,
+        codebook_size = 512,                # codebook size
+        accept_3d_fmap=True,
+    )
+
+    x = torch.randn(1, 64, 16, 16, 16)  # (B, C, D, H, W)
+    quantizer.eval()
+
+    quantized, indices, commit_loss = quantizer(x)
+
+    assert x.shape == quantized.shape
+    assert indices.shape == (1, 16, 16, 16)
+    assert torch.allclose(quantized, quantizer.get_output_from_indices(indices))
+
+def test_fvq():
+    from vector_quantize_pytorch import VectorQuantize
+    from x_transformers import ContinuousTransformerWrapper, Encoder
+
+    vq_bridge = ContinuousTransformerWrapper(
+        num_memory_tokens = 2,
+        attn_layers = Encoder(
+            dim = 256,
+            depth = 1,
+            heads = 4,
+            pre_norm_has_final_norm = False
+        )
+    )
+
+    vq = VectorQuantize(
+        dim = 256,
+        codebook_size = 512,
+        vq_bridge = vq_bridge,
+        learnable_codebook = True,
+        ema_update = False,
+        in_place_codebook_optimizer = lambda params: torch.optim.SGD(params, lr = 1e-3)
+    )
+
+    x = torch.randn(1, 1024, 256)
+    quantized, indices, commit_loss = vq(x)
+
+    assert quantized.shape == x.shape
+    assert indices.shape == (1, 1024)
+
+def test_hq():
+    from vector_quantize_pytorch import HierarchicalVQ
+
+    hq = HierarchicalVQ(
+        dim = 32,
+        codebook_size = 128,
+        accept_image_fmap = True,
+        scales = (1, 2, 4, 7),
+        quant_resi = 0.5,
+        share_quant_resi = 1
+    )
+
+    x = torch.randn(1, 32, 7, 7)
+    quantized, indices, commit_loss = hq(x)
+    reconstructed = hq.get_output_from_indices(indices)
+
+    assert quantized.shape == x.shape
+    assert reconstructed.shape == x.shape
+    assert len(indices) == 4
+    assert torch.isfinite(commit_loss).all()

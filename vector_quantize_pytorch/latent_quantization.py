@@ -1,17 +1,7 @@
 """
-Disentanglement via Latent Quantization (DiVeQ)
-Reference: https://arxiv.org/abs/2305.18378
+Disentanglement via Latent Quantization
+ - https://arxiv.org/abs/2305.18378
 Code adapted from Jax version in https://github.com/kylehkhsu/latent_quantization
-
-This module implements latent quantization for learning disentangled representations.
-Unlike traditional VQ methods, it quantizes each dimension to multiple discrete levels
-and uses learnable quantization values instead of fixed bins.
-
-Key Features:
-- Per-dimension quantization with learnable values
-- Flexible number of levels per dimension
-- Commitment and quantization losses for stable training
-- Optional codebook optimization
 """
 
 from __future__ import annotations
@@ -24,17 +14,14 @@ from torch import Tensor, int32, nn
 from torch.nn import Module
 from torch.optim import Optimizer
 
-# ===================================
-# Helper Functions
-# ===================================
+# helper functions
+
 
 def pack_one(t, pattern):
-    """Pack a single tensor using einops pattern"""
     return pack([t], pattern)
 
 
 def unpack_one(t, ps, pattern):
-    """Unpack a single tensor using einops pattern"""
     return unpack(t, ps, pattern)[0]
 
 
@@ -65,7 +52,7 @@ class LatentQuantize(Module):
                 (default is 1)
             codebook_dim (int): the dimension of the codebook.
                 If levels is a list, codebook_dim is the length of the list.
-                (default to -1) 
+                (default to -1)
             keep_num_codebooks_dim (Optional[bool]): Whether to keep the number of codebooks dimension in the output tensor. If not provided, it is set to True if num_codebooks > 1, otherwise False.
             optimize_values (Optional[bool]): Whether to optimize the values of the codebook. If not provided, it is set to True.
         """
