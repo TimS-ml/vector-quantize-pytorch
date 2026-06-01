@@ -1,3 +1,44 @@
+"""
+Vector Quantization (VQ) for PyTorch.
+
+This module implements the discrete bottleneck from "Neural Discrete
+Representation Learning" (VQ-VAE), van den Oord et al., 2017
+(https://arxiv.org/abs/1711.00937). Given continuous encoder outputs, it snaps
+each vector to its nearest entry in a learned codebook, returning the quantized
+vectors, the integer code indices, and the auxiliary training loss.
+
+The core idea:
+  - A codebook is a table of `codebook_size` learnable vectors of dimension `d`.
+  - For every input vector, find the nearest codebook entry (argmin distance)
+    and replace the input with that entry (quantization).
+  - Because argmin/lookup is non-differentiable, gradients are passed to the
+    encoder via the straight-through estimator (STE) — or one of the improved
+    variants implemented here (rotation trick, directional reparam).
+  - The codebook itself is updated either by exponential-moving-average (EMA,
+    as in the original VQ-VAE) or by gradient descent (learnable_codebook).
+
+Beyond the vanilla recipe, this file supports a large menu of extensions:
+  - Cosine-similarity codebooks (l2-normalized codes; distance = -dot product)
+    in addition to Euclidean codebooks.
+  - EMA codebook updates with Laplace smoothing (cluster_size / embed_avg
+    accumulators) *or* fully gradient-learnable codebooks.
+  - Low-dimensional codebook projection (project_in / project_out) so the
+    codebook can live in a smaller space than the model dimension.
+  - Orthogonal regularization of the codebook (https://arxiv.org/abs/2112.00384).
+  - Codebook expiry: dead codes (rarely-used entries) are re-seeded from the
+    current batch (threshold_ema_dead_code).
+  - k-means initialization of the codebook from the first batch.
+  - Improved gradient estimators: the rotation trick
+    (https://arxiv.org/abs/2410.06424) and directional reparameterization /
+    DiVeQ (https://openreview.net/forum?id=KRVnpTbx7R).
+  - Gumbel / stochastic code sampling, multi-head codebooks, affine codebook
+    reparameterization, and distributed (DDP) synchronization of statistics.
+
+Tensor shape notation used throughout (einops):
+  b = batch, n = sequence length, d = (codebook) feature dim,
+  c = codebook size (number of codes), h = heads / number of codebooks.
+"""
+
 from __future__ import annotations
 from typing import Callable
 
@@ -16,6 +57,12 @@ from torch.amp import autocast
 import einx
 from einops import rearrange, repeat, reduce, pack, unpack
 
+# ===================================
+# Helpers
+# ===================================
+# Small functional utilities used throughout: existence checks, defaults,
+# numerically-safe ops, einops pack/unpack wrappers, and init helpers.
+
 def exists(val):
     return val is not None
 
@@ -29,12 +76,16 @@ def identity(t):
     return t
 
 def at_most_one_of(*bools):
+    # used to assert mutually-exclusive options (e.g. only one of
+    # straight_through / rotation_trick / directional_reparam may be active)
     return sum([*map(int, bools)]) <= 1
 
 def l2norm(t, dim = -1,  eps = 1e-6):
+    # unit-normalize along `dim`; underlies all cosine-sim codebook logic
     return F.normalize(t, p = 2, dim = dim, eps = eps)
 
 def safe_div(num, den, eps = 1e-6):
+    # division guarded against divide-by-zero by clamping the denominator
     return num / den.clamp(min = eps)
 
 def append_dims_to(t, ndims):
@@ -53,6 +104,10 @@ def Sequential(*modules):
     return nn.Sequential(*modules)
 
 def cdist(x, y, eps = 1e-8):
+    # batched pairwise Euclidean distance via the expansion
+    #   ||x - y||^2 = ||x||^2 + ||y||^2 - 2 x·y
+    # x: (b i d), y: (b j d) -> distances (b i j). Avoids materializing the
+    # (b i j d) difference tensor that a naive subtraction would create.
     x2 = reduce(x ** 2, 'b n d -> b n', 'sum')
     y2 = reduce(y ** 2, 'b n d -> b n', 'sum')
     xy = einsum('b i d, b j d -> b i j', x, y) * -2
@@ -71,8 +126,13 @@ def accum_grad_(t, grad):
         t.grad = grad.clone().detach()
 
 def ema_inplace(old, new, decay, weight = None):
+    # Exponential moving average update, in place:
+    #   old <- old * decay + new * (1 - decay)
+    # implemented as a lerp. `weight` allows per-code weighting of the update.
+    # Used to track the EMA codebook statistics (cluster_size, embed_avg).
 
     # if old.grad is populated, add it to new and set it to None
+    # (supports a deferred/accumulated EMA update path; see accum_grad_)
 
     if exists(old.grad):
         new.add_(old.grad)
@@ -94,6 +154,9 @@ def ema_inplace(old, new, decay, weight = None):
     old.data.lerp_(new, (1. - decay) * weight)
 
 def pack_one(t, pattern):
+    # einops pack of a single tensor, returning the packed tensor plus a closure
+    # that reverses the operation. Used to flatten arbitrary leading dims into
+    # one axis (e.g. 'h * d') and later restore the original shape.
     packed, ps = pack([t], pattern)
 
     def unpack_one(to_unpack, unpack_pattern = None):
@@ -112,6 +175,7 @@ def uniform_init(*shape):
     return t
 
 def gumbel_noise(t):
+    # standard Gumbel(0,1) noise: -log(-log(U)) with U ~ Uniform(0,1)
     noise = torch.zeros_like(t).uniform_(0, 1)
     return -log(-log(noise))
 
@@ -124,9 +188,22 @@ def gumbel_sample(
     training = True,
     topk = None
 ):
+    """Pick codebook indices from per-code scores (`logits` = -distance / similarity).
+
+    Deterministic argmax by default; with `stochastic` and temperature > 0 it
+    becomes Gumbel-argmax sampling (Gumbel-max trick) for exploratory codebook
+    usage during training. With `straight_through`, returns a differentiable
+    one-hot whose forward value is the hard one-hot but whose gradient flows
+    through the softmax (Gumbel-softmax STE).
+
+    Returns:
+        ind:     selected indices, shape (... [k]) — `k` extra axis if topk set.
+        one_hot: one-hot (or soft-through) selection, shape (... c).
+    """
     dtype, size = logits.dtype, logits.shape[dim]
 
     if training and stochastic and temperature > 0:
+        # Gumbel-max trick: argmax(logits/temp + gumbel) ~ sampling from softmax
         sampling_logits = (logits / temperature) + gumbel_noise(logits)
     else:
         sampling_logits = logits
@@ -141,16 +218,28 @@ def gumbel_sample(
     if not straight_through or temperature <= 0. or not training:
         return ind, one_hot
 
+    # straight-through: forward keeps the hard one-hot, backward uses the
+    # softmax probabilities π1 (the `+ π1 - π1.detach()` cancels in forward)
     π1 = (logits / temperature).softmax(dim = dim)
     one_hot = one_hot + π1 - π1.detach()
 
     return ind, one_hot
 
 def laplace_smoothing(x, n_categories, eps = 1e-5, dim = -1):
+    # additive (Laplace) smoothing of counts so that no code ever has exactly
+    # zero cluster mass, which would make the EMA codebook update divide by 0
     denom = x.sum(dim = dim, keepdim = True)
     return (x + eps) / (denom + n_categories * eps)
 
+# ===================================
+# Codebook init / sampling / k-means
+# ===================================
+# Helpers to draw seed vectors for codebook initialization and dead-code
+# replacement, and to run k-means (used for kmeans_init).
+
 def sample_vectors(samples, num):
+    # draw `num` vectors from `samples` (without replacement if enough exist,
+    # otherwise with replacement). Used to seed/replace codebook entries.
     num_samples, device = samples.shape[0], samples.device
     if num_samples >= num:
         indices = torch.randperm(num_samples, device = device)[:num]
@@ -166,6 +255,9 @@ def pad_shape(shape, size, dim = 0):
     return [size if i == dim else s for i, s in enumerate(shape)]
 
 def sample_multinomial(total_count, probs):
+    # draw a single multinomial count vector summing to `total_count` by
+    # sequential binomial sampling (used to split a sampling budget across DDP
+    # ranks proportionally to how many vectors each rank holds)
     device = probs.device
     probs = probs.cpu()
 
@@ -187,7 +279,11 @@ def sample_multinomial(total_count, probs):
 
     return sample.to(device)
 
+# --- distributed gather helpers: collect variably-sized samples across ranks ---
+
 def all_gather_sizes(x, dim):
+    # gather the length of axis `dim` from every rank so that variably-sized
+    # tensors can be exchanged below
     size = tensor(x.shape[dim], dtype = torch.long, device = x.device)
     all_sizes = [torch.empty_like(size) for _ in range(distributed.get_world_size())]
     distributed.all_gather(all_sizes, size)
@@ -206,6 +302,9 @@ def all_gather_variably_sized(x, sizes, dim = 0):
     return all_x
 
 def sample_vectors_distributed(local_samples, num):
+    # DDP-aware version of sample_vectors: each rank contributes a share of the
+    # `num` requested samples proportional to its local sample count, then all
+    # samples are gathered so every rank ends up with the same global selection
     local_samples = rearrange(local_samples, '1 ... -> ...')
 
     rank = distributed.get_rank()
@@ -226,6 +325,8 @@ def sample_vectors_distributed(local_samples, num):
     return rearrange(out, '... -> 1 ...')
 
 def batched_bincount(x, *, minlength):
+    # per-row bincount over a batch: counts how many inputs fell into each of
+    # `minlength` clusters, for every codebook row independently
     batch, dtype, device = x.shape[0], x.dtype, x.device
     target = torch.zeros(batch, minlength, dtype = dtype, device = device)
     values = torch.ones_like(x)
@@ -240,11 +341,26 @@ def kmeans(
     sample_fn = batched_sample_vectors,
     all_reduce_fn = noop
 ):
+    """Lloyd's k-means over batched (multi-codebook) sample sets.
+
+    Args:
+        samples:      (h n d) input vectors per codebook row.
+        num_clusters: number of cluster centroids = codebook_size (c).
+        use_cosine_sim: if True, assign by max dot product (cosine, since inputs
+                        are normalized) and renormalize centroids; else Euclidean.
+        sample_fn / all_reduce_fn: hooks for DDP-aware seeding / cross-rank sums.
+
+    Returns:
+        means: (h c d) learned centroids, used as the initial codebook.
+        bins:  (h c) final per-cluster counts.
+    """
     num_codebooks, dim, dtype, device = samples.shape[0], samples.shape[-1], samples.dtype, samples.device
 
+    # seed centroids by sampling actual data points
     means = sample_fn(samples, num_clusters)
 
     for _ in range(num_iters):
+        # assignment step: each sample -> nearest centroid
         if use_cosine_sim:
             dists = samples @ rearrange(means, 'h n d -> h d n')
         else:
@@ -254,9 +370,11 @@ def kmeans(
         bins = batched_bincount(buckets, minlength = num_clusters)
         all_reduce_fn(bins)
 
+        # clusters that got no points: keep their old centroid (avoid /0 below)
         zero_mask = bins == 0
         bins_min_clamped = bins.masked_fill(zero_mask, 1)
 
+        # update step: new centroid = mean of assigned samples
         new_means = buckets.new_zeros(num_codebooks, num_clusters, dim, dtype = dtype)
 
         new_means.scatter_add_(1, repeat(buckets, 'h n -> h n d', d = dim), samples)
@@ -266,6 +384,7 @@ def kmeans(
         if use_cosine_sim:
             new_means = l2norm(new_means)
 
+        # only overwrite centroids that actually received points
         means = torch.where(
             rearrange(zero_mask, '... -> ... 1'),
             means,
@@ -274,15 +393,29 @@ def kmeans(
 
     return means, bins
 
+# ===================================
+# Gradient estimators (STE / rotation / directional reparam)
+# ===================================
+# The quantization argmax/lookup is non-differentiable. These functions give
+# the encoder a usable gradient signal through the VQ bottleneck.
+
 # straight through
 
 def straight_through(src, tgt):
+    # Straight-Through Estimator (STE): forward returns `tgt` (the quantized
+    # code), but the gradient flows as if the identity `src` (the encoder
+    # output) were passed through. forward = src + (tgt - src) = tgt;
+    # backward = d/d(src) since (tgt - src) is detached.
     return src + (tgt - src).detach()
 
 # rotation trick related
 
 def efficient_rotation_trick_transform(u, q, e):
-    """
+    """Apply, to vector `e`, the (Householder-style) rotation that maps the unit
+    vector `u` onto the unit vector `q`, computed without materializing the full
+    rotation matrix. `u`, `q` are detached, so this acts as a fixed rotation in
+    the backward pass — the key to the rotation-trick gradient.
+
     4.2 in https://arxiv.org/abs/2410.06424
     """
     e = rearrange(e, 'b d -> b 1 d')
@@ -297,6 +430,14 @@ def efficient_rotation_trick_transform(u, q, e):
     return rearrange(out, '... 1 d -> ... d')
 
 def rotate_to(src, tgt):
+    """Rotation-trick replacement for the STE (https://arxiv.org/abs/2410.06424).
+
+    Instead of copying gradients straight through, it returns a vector equal to
+    `tgt` (the code) in value, obtained by *rotating and rescaling* `src` (the
+    encoder output). Because the rotation/scale are treated as constants in the
+    backward pass, the encoder receives a gradient that respects the direction
+    change between input and code, reducing the STE's bias.
+    """
     # rotation trick STE (https://arxiv.org/abs/2410.06424) to get gradients through VQ layer.
     src, inverse = pack_one(src, '* d')
     tgt, _ = pack_one(tgt, '* d')
@@ -318,6 +459,10 @@ def rotate_to(src, tgt):
 # figure 1. https://openreview.net/forum?id=KRVnpTbx7R
 
 def directional_reparam(src, tgt, noise_variance = 5e-3):
+    # Directional reparameterization (DiVeQ): reconstruct the code as
+    #   src + (unit direction of (tgt - src), slightly noised) * ||tgt - src||
+    # The magnitude flows gradients while the direction is detached, giving a
+    # learnable-codebook alternative to the STE. See fig. 1 of the paper above.
     error_dir = tgt - src
     error_dir_norm = error_dir.norm(dim = -1, keepdim = True)
 
@@ -326,24 +471,84 @@ def directional_reparam(src, tgt, noise_variance = 5e-3):
 
     return src + unit_noised_dir * error_dir_norm
 
-# distributed helpers
+# ===================================
+# Distributed helpers
+# ===================================
 
 @cache
 def is_distributed():
+    # True only under a multi-process DDP run; gates the cross-rank reductions
     return distributed.is_initialized() and distributed.get_world_size() > 1
 
-# regularization losses
+# ===================================
+# Regularization losses
+# ===================================
 
 def orthogonal_loss_fn(t):
-    # eq (2) from https://arxiv.org/abs/2112.00384
+    # Codebook orthogonal regularization (eq. (2) of https://arxiv.org/abs/2112.00384).
+    # Pushes codebook vectors to be mutually orthogonal: penalizes the mean
+    # squared pairwise cosine similarity, minus the 1/n self-similarity baseline.
+    # Encourages codebook diversity / fuller utilization of the embedding space.
     h, n = t.shape[:2]
     normed_codes = l2norm(t)
     cosine_sim = einsum('h i d, h j d -> h i j', normed_codes, normed_codes)
     return (cosine_sim ** 2).sum() / (h * n ** 2) - (1 / n)
 
-# distance types
+# ===================================
+# Codebook (Euclidean / Cosine-Sim)
+# ===================================
 
 class Codebook(Module):
+    """The codebook itself: a table of code vectors plus the machinery to assign
+    inputs to codes and to update the codes.
+
+    This single class implements *both* distance regimes (the "EuclideanCodebook"
+    and "CosineSimCodebook" of the VQ-VAE literature), switched by
+    `use_cosine_sim`:
+      - Euclidean (default): nearest code by L2 distance (-cdist).
+      - Cosine-sim: inputs and codes are l2-normalized and assignment is by
+        maximum dot product (cosine similarity).
+
+    Codebook learning here is by exponential moving average (EMA), as in the
+    original VQ-VAE, rather than gradient descent on the codes (unless
+    `learnable_codebook` is set). The EMA tracks, per code:
+      - cluster_size (c): how much usage mass the code has accumulated, and
+      - embed_avg (c d): the running sum of vectors assigned to the code,
+    and the actual code = embed_avg / cluster_size (with Laplace smoothing).
+
+    Key __init__ args:
+        dim, codebook_size: feature dim `d` and number of codes `c`.
+        num_codebooks:      `h`, number of parallel codebooks (multi-head).
+        kmeans_init/kmeans_iters: seed the codebook from the first batch via
+                            k-means instead of random init.
+        decay:              EMA decay for cluster_size / embed_avg (closer to 1
+                            = slower-moving codebook).
+        eps:                Laplace smoothing / numerical epsilon.
+        threshold_ema_dead_code: codes with EMA usage below this are "dead" and
+                            get re-seeded from the batch (expire_codes_).
+        reset_cluster_size: usage mass assigned to a freshly replaced code.
+        learnable_codebook: make `embed` an nn.Parameter (gradient-trainable)
+                            rather than an EMA buffer.
+        gumbel_sample/sample_codebook_temp: stochastic vs argmax code selection.
+        ema_update/manual_ema_update: whether/when EMA stats are applied.
+        affine_param + related: optional affine reparam of the codebook (matches
+                            codebook statistics to batch statistics).
+        use_ddp/sync_kmeans/sync_affine_param: distributed synchronization.
+        use_cosine_sim:     pick cosine-sim regime (see above).
+        vq_bridge:          optional module transforming codes before distance.
+
+    Registered buffers / state:
+        initted     (bool):   whether codebook has been initialized (False until
+                              k-means runs if kmeans_init).
+        cluster_size (h c):   EMA usage mass per code.
+        embed_avg    (h c d): EMA running vector sum per code.
+        embed        (h c d): the actual code vectors (buffer, or Parameter if
+                              learnable_codebook).
+
+    forward input/output shapes:
+        input  x: (h b n d) or (b n d) (a codebook dim is added if missing).
+        returns quantize (same shape as x), embed_ind (indices), dist (scores).
+    """
     def __init__(
         self,
         dim,
@@ -370,12 +575,15 @@ class Codebook(Module):
         vq_bridge: Module | None = None
     ):
         super().__init__()
+        # cosine-sim codebooks operate on unit vectors, so inputs are l2-normed
         self.transform_input = identity if not use_cosine_sim else l2norm
 
         self.decay = decay
         self.ema_update = ema_update
         self.manual_ema_update = manual_ema_update
 
+        # initialize codes: zeros as a placeholder if k-means will overwrite them
+        # on the first batch, else random (Kaiming-uniform) vectors
         if kmeans_init:
             embed = torch.zeros(num_codebooks, codebook_size, dim)
         else:
@@ -390,6 +598,8 @@ class Codebook(Module):
         self.kmeans_iters = kmeans_iters
         self.eps = eps
 
+        # codes whose EMA usage falls below this threshold are treated as dead
+        # and re-seeded from the current batch (see expire_codes_)
         self.threshold_ema_dead_code = threshold_ema_dead_code
         self.has_dead_code_replacement = threshold_ema_dead_code > 0
 
@@ -402,6 +612,7 @@ class Codebook(Module):
         self.use_ddp = use_ddp
         assert not (use_ddp and num_codebooks > 1 and kmeans_init), 'kmeans init is not compatible with multiple codebooks in distributed environment for now'
 
+        # pick DDP-synchronized vs single-process sampling/reduction functions
         self.sample_fn = sample_vectors_distributed if use_ddp and sync_kmeans else batched_sample_vectors
 
         self.replace_sample_fn = sample_vectors_distributed if use_ddp and sync_kmeans else batched_sample_vectors
@@ -409,10 +620,14 @@ class Codebook(Module):
         self.kmeans_all_reduce_fn = distributed.all_reduce if use_ddp and sync_kmeans else noop
         self.all_reduce_fn = distributed.all_reduce if use_ddp else noop
 
+        # core EMA state. initted is False when kmeans_init defers initialization
+        # to the first forward; cluster_size/embed_avg are the EMA accumulators.
         self.register_buffer('initted', tensor(not kmeans_init))
         self.register_buffer('cluster_size', torch.ones(num_codebooks, codebook_size))
         self.register_buffer('embed_avg', embed.clone())
 
+        # codes are a plain buffer for EMA training, or a Parameter when the
+        # codebook is trained by gradient descent (learnable_codebook)
         self.learnable_codebook = learnable_codebook
         if learnable_codebook:
             self.embed = nn.Parameter(embed)
@@ -433,6 +648,8 @@ class Codebook(Module):
         if not affine_param:
             return
 
+        # affine reparam: track running mean/variance of both the codebook and
+        # the incoming batch so codes can be affinely matched to batch statistics
         self.affine_param_batch_decay = affine_param_batch_decay
         self.affine_param_codebook_decay = affine_param_codebook_decay
 
@@ -446,6 +663,16 @@ class Codebook(Module):
 
     @torch.jit.ignore
     def init_embed_(self, data, mask = None):
+        """Lazily initialize the codebook from data via k-means (kmeans_init).
+
+        Runs once: when `initted` is False, cluster `data` into `codebook_size`
+        centroids and copy them into the EMA state (embed_avg / cluster_size),
+        then materialize `embed`. No-op on every subsequent call.
+
+        Args:
+            data: (h n d) flattened batch of input vectors.
+            mask: optional (h n) bool mask to ignore padding positions.
+        """
         if self.initted:
             return
 
@@ -462,6 +689,8 @@ class Codebook(Module):
             all_reduce_fn = self.kmeans_all_reduce_fn
         )
 
+        # seed EMA accumulators consistent with embed_avg = code * cluster_size,
+        # then derive embed = embed_avg / cluster_size and mark as initialized
         embed_sum = embed * rearrange(cluster_size, '... -> ... 1')
 
         self.embed_avg.data.copy_(embed_sum)
@@ -471,6 +700,8 @@ class Codebook(Module):
 
     @torch.jit.ignore
     def update_with_decay(self, buffer_name, new_value, decay):
+        # EMA-update a named buffer in place (old*decay + new*(1-decay)),
+        # initializing it on first use. Used for the affine mean/variance stats.
         old_value = getattr(self, buffer_name)
 
         needs_init = getattr(self, buffer_name + "_needs_init", False)
@@ -488,6 +719,11 @@ class Codebook(Module):
 
     @torch.jit.ignore
     def update_affine(self, data, embed, mask = None):
+        """Update the running affine statistics (mean/variance) of the codebook
+        and of the input batch. These let the forward pass affinely map codes
+        into the batch's distribution, keeping codebook and data aligned as the
+        encoder drifts. Supports distributed (sync_affine_param) reduction.
+        """
         assert self.affine_param
 
         var_fn = partial(torch.var, unbiased = False)
@@ -539,6 +775,9 @@ class Codebook(Module):
         self.update_with_decay('batch_variance', batch_variance, self.affine_param_batch_decay)
 
     def replace(self, batch_samples, batch_mask):
+        # Overwrite the codes flagged by `batch_mask` (per codebook row) with
+        # fresh vectors sampled from the current batch, and reset their EMA state
+        # so they start accumulating usage from a clean slate.
         if self.use_cosine_sim:
             batch_samples = l2norm(batch_samples)
 
@@ -553,6 +792,13 @@ class Codebook(Module):
             self.embed_avg.data[ind][mask] = sampled * self.reset_cluster_size
 
     def expire_codes_(self, batch_samples):
+        """Codebook expiry: detect dead (under-used) codes and re-seed them.
+
+        Codes whose EMA `cluster_size` has fallen below
+        `threshold_ema_dead_code` are considered dead and replaced with random
+        vectors from the current batch. This combats codebook collapse (a few
+        codes hogging all assignments while the rest go unused). Training-only.
+        """
         if not self.has_dead_code_replacement or not self.training:
             return
 
@@ -565,6 +811,11 @@ class Codebook(Module):
         self.replace(batch_samples, batch_mask = expired_codes)
 
     def update_ema(self):
+        # Recompute the codebook from EMA accumulators:
+        #   embed = embed_avg / cluster_size
+        # cluster_size is Laplace-smoothed (then re-scaled to preserve the total
+        # count) so empty codes don't blow up the division. Cosine-sim codes are
+        # re-normalized to the unit sphere afterwards.
         cluster_size = laplace_smoothing(self.cluster_size, self.codebook_size, self.eps) * self.cluster_size.sum(dim = -1, keepdim = True)
 
         embed_normalized = self.embed_avg / rearrange(cluster_size, '... -> ... 1')
@@ -582,17 +833,29 @@ class Codebook(Module):
         ema_update_weight: Tensor | Callable | None = None,
         accum_ema_update = False
     ):
+        """Fold one batch into the EMA accumulators (cluster_size, embed_avg).
+
+        Args:
+            flatten:      (h n d) input vectors for this batch.
+            embed_onehot: (h n c) one-hot assignment of each input to a code.
+            mask:         optional (h n) bool mask to drop padding positions.
+            ema_update_weight / accum_ema_update: custom weighting / deferral.
+        """
         if self.affine_param:
+            # map inputs through the inverse affine transform before accumulating
             codebook_std = self.codebook_variance.clamp(min = 1e-5).sqrt()
             batch_std = self.batch_variance.clamp(min = 1e-5).sqrt()
             flatten = (flatten - self.batch_mean) * (codebook_std / batch_std) + self.codebook_mean
 
         if exists(mask):
+            # zero out padding positions so they don't contribute to the counts
             embed_onehot = embed_onehot.masked_fill(~rearrange(mask, '... -> ... 1'), 0.)
 
+        # per-code usage count for this batch (summed across distributed ranks)
         cluster_size = embed_onehot.sum(dim = 1)
         self.all_reduce_fn(cluster_size)
 
+        # per-code sum of assigned input vectors (one-hot weighted)
         embed_sum = einsum('h n d, h n c -> h c d', flatten, embed_onehot)
         embed_sum = embed_sum.contiguous()
         self.all_reduce_fn(embed_sum)
@@ -600,6 +863,8 @@ class Codebook(Module):
         if callable(ema_update_weight):
             ema_update_weight = ema_update_weight(embed_sum, cluster_size)
 
+        # either stash the contribution as a pending gradient (manual/deferred
+        # EMA across micro-batches) or apply the EMA update immediately
         if accum_ema_update:
             accum_grad_(self.cluster_size, cluster_size)
             accum_grad_(self.embed_avg, embed_sum)
@@ -616,6 +881,12 @@ class Codebook(Module):
         accum_ema_update = False,
         ema_update = None
     ):
+        """Full per-step codebook maintenance:
+          1. accumulate this batch into the EMA stats,
+          2. (unless deferred) recompute `embed` from the stats,
+          3. replace any dead codes.
+        Skipped entirely if neither EMA updates nor dead-code replacement apply.
+        """
         ema_update = default(ema_update, self.ema_update)
 
         if not ema_update and not self.has_dead_code_replacement:
@@ -639,6 +910,10 @@ class Codebook(Module):
         ema_update_weight: Tensor | Callable | None = None,
         accum_ema_update = False
     ):
+        # Apply an EMA codebook update given *precomputed* indices (rather than
+        # recomputing distances/argmax in forward). Reconstructs the one-hot
+        # assignment from `embed_ind` and folds it into the EMA stats. Used when
+        # indices were produced elsewhere (e.g. residual-VQ stacks).
         needs_codebook_dim = x.ndim < 4
         x = x.float()
 
@@ -652,6 +927,7 @@ class Codebook(Module):
             mask = repeat(mask, 'b n -> c (b h n)', c = flatten.shape[0], h = flatten.shape[-2] // (mask.shape[0] * mask.shape[1]))
 
         embed_ind, _ = pack([embed_ind], 'h *')
+        # -1 marks masked/padding positions; map to 0 for one_hot, masked out later
         embed_ind = embed_ind.masked_fill(embed_ind == -1, 0)
         embed_onehot = F.one_hot(embed_ind, self.codebook_size).type(dtype)
 
@@ -671,6 +947,25 @@ class Codebook(Module):
         topk = None,
         update_usage = True
     ):
+        """Quantize inputs against the codebook.
+
+        Steps:
+          1. cast to float, add a codebook (head) axis if missing, flatten the
+             (b n) axes -> (h * d) so all positions are processed uniformly.
+          2. lazily k-means-init the codebook on the first batch.
+          3. fetch codes (optionally affine-transformed / vq_bridge'd / detached).
+          4. compute distance/similarity of each input to every code:
+               - cosine-sim: dot product (h n d, h c d -> h n c)
+               - euclidean:  -cdist
+          5. select code indices via gumbel_sample (argmax, or stochastic).
+          6. gather the chosen code vectors -> `quantize`.
+          7. (training) fold this batch into the EMA codebook + expire dead codes.
+
+        Returns:
+            quantize:  (h ... d) chosen code vectors (input shape restored).
+            embed_ind: code indices.
+            dist:      (h n c) distance/similarity matrix (used for losses).
+        """
         ema_update = default(ema_update, self.ema_update)
 
         needs_codebook_dim = x.ndim < 4
@@ -678,21 +973,26 @@ class Codebook(Module):
 
         x = x.float()
 
+        # ensure a leading codebook/head axis `h`
         if needs_codebook_dim:
             x = rearrange(x, '... -> 1 ...')
 
         dtype = x.dtype
+        # collapse all non-(h, d) axes into one so distances are batched uniformly
         flatten, unpack_one = pack_one(x, 'h * d')
 
         if exists(mask):
             mask = repeat(mask, 'b n -> c (b h n)', c = flatten.shape[0], h = flatten.shape[-2] // (mask.shape[0] * mask.shape[1]))
 
+        # k-means init on first call (no-op afterwards)
         self.init_embed_(flatten, mask = mask)
 
         if self.affine_param:
             self.update_affine(flatten, self.embed, mask = mask)
 
         # get maybe learnable codes
+        # detach unless the codebook is gradient-trained, so the distance/quantize
+        # path doesn't backprop into the (EMA-owned) codes
 
         embed = self.embed if self.learnable_codebook else self.embed.detach()
 
@@ -704,6 +1004,9 @@ class Codebook(Module):
             embed = self.vq_bridge(embed)
 
         # affine params
+        # affinely map codes into the batch's running distribution before
+        # measuring distance (inverse of the transform applied to inputs in
+        # track_cluster_size_and_embed_avg)
 
         if self.affine_param:
             codebook_std = self.codebook_variance.clamp(min = 1e-5).sqrt()
@@ -714,6 +1017,8 @@ class Codebook(Module):
         # and calculate distance
 
         if exists(codebook_transform_fn):
+            # implicit/per-position neural codebook: codes depend on the input,
+            # so distances must be computed against per-position transformed codes
             transformed_embed = codebook_transform_fn(embed)
             transformed_embed = rearrange(transformed_embed, 'h b n c d -> h (b n) c d')
 
@@ -724,12 +1029,16 @@ class Codebook(Module):
                 broadcastable_input = rearrange(flatten, '... d -> ... 1 d')
                 dist = -F.pairwise_distance(broadcastable_input, transformed_embed)
         else:
+            # standard static codebook distance:
+            #   cosine-sim -> dot product (higher = closer)
+            #   euclidean  -> negative L2 distance (higher = closer)
             if self.use_cosine_sim:
                  dist = einsum('h n d, h c d -> h n c', flatten, embed)
             else:
                  dist = -cdist(flatten, embed)
 
         # sample or argmax depending on temperature
+        # gumbel_sample returns the chosen index plus a one-hot assignment
 
         embed_ind, embed_onehot = self.gumbel_sample(dist, dim = -1, topk = topk, temperature = sample_codebook_temp, training = self.training)
 
@@ -742,6 +1051,8 @@ class Codebook(Module):
             transformed_embed = unpack_one(transformed_embed, 'h * c d')
 
         if self.training:
+            # training: gather codes via one-hot matmul so gradients can flow to
+            # the one-hot (needed when straight_through / learnable codebook)
             if exists(topk):
                 unpacked_onehot = unpack_one(embed_onehot, 'h * k c')
             else:
@@ -753,6 +1064,7 @@ class Codebook(Module):
                 quantize = einsum('h b n ... c, h c d -> h b n ... d', unpacked_onehot, embed)
 
         else:
+            # inference: a plain gather/index is cheaper than the one-hot matmul
             if exists(codebook_transform_fn):
                 # quantize = einx.get_at('h b n [c] d, h b n -> h b n d', transformed_embed, embed_ind)
 
@@ -767,9 +1079,12 @@ class Codebook(Module):
                 repeated_embed_ind = repeat(embed_ind, 'h b n -> h b n d', d = embed.shape[-1])
                 quantize = repeated_embed.gather(-2, repeated_embed_ind)
 
+        # fold this batch into the EMA codebook and expire dead codes (training,
+        # unless frozen / usage-tracking disabled / returning topk candidates)
         if self.training and update_usage and not freeze_codebook and not exists(topk):
             self.update_codebook(flatten, embed_onehot, mask = mask, ema_update_weight = ema_update_weight, accum_ema_update = accum_ema_update, ema_update = ema_update)
 
+        # drop the synthetic codebook axis if it was added at the top
         if needs_codebook_dim:
             quantize, embed_ind = map(lambda t: rearrange(t, '1 ... -> ...'), (quantize, embed_ind))
 
@@ -777,8 +1092,11 @@ class Codebook(Module):
 
         return quantize, embed_ind, dist
 
-# main class
+# ===================================
+# VectorQuantize (main module)
+# ===================================
 
+# itemized training losses returned when return_loss_breakdown = True
 LossBreakdown = namedtuple('LossBreakdown', [
     'commitment',
     'codebook_diversity',
@@ -787,6 +1105,49 @@ LossBreakdown = namedtuple('LossBreakdown', [
 ])
 
 class VectorQuantize(Module):
+    """Vector-quantization bottleneck module (VQ-VAE, https://arxiv.org/abs/1711.00937).
+
+    Wraps a `Codebook` with the surrounding glue: optional low-dim projection in
+    and out, multi-head splitting, input layout handling (channel-last / image /
+    3d feature maps / masked variable-length sequences), the choice of gradient
+    estimator (STE / rotation trick / directional reparam), and all auxiliary
+    losses (commitment, codebook diversity, orthogonal regularization).
+
+    Key __init__ args and their effect:
+        dim:                  model feature dimension of the input/output.
+        codebook_size:        number of discrete codes `c`.
+        codebook_dim:         dimension the codebook lives in; if != dim*heads a
+                              linear project_in/project_out pair is inserted
+                              (low-dim codebook projection).
+        heads / separate_codebook_per_head: multi-head VQ; with `separate_*`
+                              each head gets its own codebook (num_codebooks=heads).
+        decay:                EMA decay for the codebook.
+        use_cosine_sim:       cosine vs Euclidean codebook.
+        kmeans_init/kmeans_iters: k-means codebook initialization.
+        threshold_ema_dead_code: dead-code expiry threshold (0 disables).
+        commitment_weight:    weight on the commitment loss pulling encoder
+                              outputs toward their chosen codes.
+        commitment_use_cross_entropy_loss: use CE-to-distance instead of MSE.
+        orthogonal_reg_weight + flags: codebook orthogonal regularization.
+        codebook_diversity_loss_weight/temperature: entropy-based usage spreading.
+        stochastic_sample_codes/sample_codebook_temp: Gumbel stochastic sampling.
+        straight_through / rotation_trick / directional_reparam: mutually
+                              exclusive gradient estimators through the bottleneck.
+        learnable_codebook / in_place_codebook_optimizer: gradient-trained codebook
+                              (optionally with its own inner optimizer step).
+        affine_param + decays: affine codebook reparameterization.
+        sync_codebook / sync_affine_param: distributed (DDP) synchronization.
+        sync_update_v:        optimistic/pessimistic synchronous-update blend.
+        channel_last / accept_image_fmap / accept_3d_fmap: input tensor layout.
+        return_zeros_for_masked_padding: what to emit at masked positions.
+
+    forward input/output:
+        input  x: (b n d) channel-last, or (b d n), or image (b c h w), or
+                  3d (b c d h w); a single token (b d) is also accepted.
+        returns (quantize, indices, loss) — same spatial layout as input for
+                `quantize`; `indices` are integer codes; `loss` is the scalar
+                training loss. With return_loss_breakdown, also a LossBreakdown.
+    """
     def __init__(
         self,
         dim,
@@ -847,6 +1208,8 @@ class VectorQuantize(Module):
         self.heads = heads
         self.separate_codebook_per_head = separate_codebook_per_head
 
+        # low-dim codebook projection: if the codebook dimension (times heads)
+        # differs from the model dim, project in before / out after quantization
         codebook_dim = default(codebook_dim, dim)
         codebook_input_dim = codebook_dim * heads
 
@@ -881,6 +1244,7 @@ class VectorQuantize(Module):
         self.codebook_diversity_temperature = codebook_diversity_temperature
         self.codebook_diversity_loss_weight = codebook_diversity_loss_weight
 
+        # the three gradient estimators are mutually exclusive
         assert at_most_one_of(straight_through, rotation_trick, directional_reparam)
         self.rotation_trick = rotation_trick
 
@@ -900,12 +1264,14 @@ class VectorQuantize(Module):
 
         codebook_class = Codebook
 
+        # bind sampling options into the codebook's selection function
         gumbel_sample_fn = partial(
             gumbel_sample,
             stochastic = stochastic_sample_codes,
             straight_through = straight_through
         )
 
+        # default to DDP synchronization whenever running distributed
         if not exists(sync_codebook):
             sync_codebook = is_distributed()
 
@@ -965,6 +1331,8 @@ class VectorQuantize(Module):
 
     @property
     def codebook(self):
+        # expose the raw code table; drop the singleton head axis unless each
+        # head has its own codebook
         codebook = self._codebook.embed
 
         if self.separate_codebook_per_head:
@@ -980,6 +1348,9 @@ class VectorQuantize(Module):
         self._codebook.embed.copy_(codes)
 
     def get_codes_from_indices(self, indices):
+        # inverse lookup: map integer code indices back to their code vectors
+        # (used to reconstruct embeddings from saved indices). Handles the
+        # multi-head gather and restores the requested channel layout.
         codebook = self.codebook
         is_multiheaded = codebook.ndim > 2
 
@@ -1002,10 +1373,13 @@ class VectorQuantize(Module):
         return codes
 
     def get_output_from_indices(self, indices):
+        # full decode path: indices -> code vectors -> project_out to model dim
         codes = self.get_codes_from_indices(indices)
         return self.project_out(codes)
 
     def update_in_place_optimizer(self):
+        # step the inner optimizer that trains a learnable codebook in place
+        # (averaging gradients across ranks under DDP first)
         if not exists(self.in_place_codebook_optimizer):
             return
 
@@ -1026,6 +1400,9 @@ class VectorQuantize(Module):
         self.in_place_codebook_optimizer.zero_grad()
 
     def maybe_split_heads_from_input(self, x):
+        # split the channel dim into `heads`. Separate codebooks -> a real `h`
+        # axis (one codebook per head); shared codebook -> fold heads into batch
+        # so a single codebook sees all heads.
         if self.heads == 1:
             return x
 
@@ -1033,11 +1410,16 @@ class VectorQuantize(Module):
         return rearrange(x, f'b n (h d) -> {ein_rhs_eq}', h = self.heads)
 
     def expire_codes_(self, x):
+        # public hook to run dead-code expiry from raw inputs (transform + split
+        # heads to match the codebook's internal layout first)
         x = self._codebook.transform_input(x)
         x = self.maybe_split_heads_from_input(x)
         self._codebook.expire_codes_(x)
 
     def update_ema_indices(self, x, indices, mask = None):
+        # apply an EMA codebook update from externally-provided code `indices`
+        # (rather than recomputing them), after putting `x`/`indices` into the
+        # codebook's internal layout. Mirrors the layout handling in forward.
         if self.accept_image_fmap:
             assert not exists(mask)
             height, width = x.shape[-2:]
@@ -1086,6 +1468,29 @@ class VectorQuantize(Module):
         accum_ema_update = False,
         ema_update = None
     ):
+        """Quantize `x` and (in training) compute the auxiliary loss.
+
+        High-level flow:
+          1. normalize input layout (lens->mask, single-token, image/3d/transpose).
+          2. project_in -> split heads -> transform_input (l2norm if cosine).
+          3. call the inner Codebook to get quantize / indices / distances.
+          4. optional in-place codebook optimizer step (learnable codebook).
+          5. apply the gradient estimator (rotation trick / directional reparam /
+             STE) so the encoder gets gradients through the discrete bottleneck.
+          6. aggregate losses: codebook-diversity, commitment, orthogonal reg.
+          7. merge heads -> project_out -> restore the original layout/masking.
+
+        Args:
+            x:       encoder output, layout per accept_*/channel_last flags.
+            indices: if given, return cross-entropy of `distances` to these codes
+                     instead of quantizing (e.g. NaturalSpeech2 residual training).
+            mask / lens: variable-length masking (mutually exclusive).
+            topk:    return top-k candidate codes instead of the single nearest.
+            return_loss_breakdown: also return the itemized LossBreakdown.
+
+        Returns:
+            (quantize, embed_ind, loss) — plus LossBreakdown if requested.
+        """
         orig_input, input_requires_grad = x, x.requires_grad
 
         # freezing codebook
@@ -1128,6 +1533,7 @@ class VectorQuantize(Module):
             x = rearrange(x, 'b d n -> b n d')
 
         # project input
+        # (low-dim codebook projection; Identity if no projection needed)
 
         x = self.project_in(x)
 
@@ -1153,16 +1559,20 @@ class VectorQuantize(Module):
         )
 
         # quantize
+        # `distances` is the (h n c) score matrix, reused below for CE-based
+        # commitment and codebook-diversity losses
 
         quantize, embed_ind, distances = self._codebook(x, **codebook_forward_kwargs)
 
         quantize = quantize.type(dtype)
 
-        # losses for loss breakdown
+        # losses for loss breakdown (default to zero scalar)
 
         commit_loss = orthogonal_reg_loss = inplace_optimize_loss = codebook_diversity_loss = self.zero
 
         # one step in-place update
+        # take a gradient step on a learnable codebook by minimizing
+        # MSE(quantize, x.detach()), then re-quantize with the updated codes
 
         if should_inplace_optimize and self.training and not freeze_codebook:
 
@@ -1192,6 +1602,8 @@ class VectorQuantize(Module):
 
         if self.training:
             # determine code to use for commitment loss
+            # detach the code unless the codebook is being learned by gradient,
+            # so commitment only pulls the *encoder* toward the code (not vice versa)
             maybe_detach = torch.detach if not self.learnable_codebook or freeze_codebook else identity
 
             commit_quantize = maybe_detach(quantize)
@@ -1202,6 +1614,8 @@ class VectorQuantize(Module):
                 x = repeat(x, '... d -> ... k d', k = topk)
 
             # spare rotation trick calculation if inputs do not need gradients
+            # rewrite `quantize` so its forward value is unchanged but the
+            # encoder receives a gradient through the discrete bottleneck
 
             if input_requires_grad:
 
@@ -1214,6 +1628,8 @@ class VectorQuantize(Module):
                     quantize = straight_through(x, quantize)
 
             if self.sync_update_v > 0.:
+                # optimistic/pessimistic synchronous update: add a scaled copy of
+                # the (non-detached) quantize so its gradient nudges the codebook
                 # (21) in https://minyoungg.github.io/vqtorch/assets/draft_050523.pdf
                 quantize = quantize + self.sync_update_v * (quantize - quantize.detach())
 
@@ -1221,6 +1637,8 @@ class VectorQuantize(Module):
         # used for (1) naturalspeech2 training residual vq latents to be close to the correct codes and (2) cross-entropy based commitment loss
 
         def calculate_ce_loss(codes):
+            # cross-entropy between the (negative-)distance logits and target
+            # `codes`; rearranges the distance matrix into (b, classes, ...) form
             if not is_multiheaded:
                 dist_einops_eq = '1 b n l -> b l n'
             elif self.separate_codebook_per_head:
@@ -1237,6 +1655,7 @@ class VectorQuantize(Module):
             return ce_loss
 
         # if returning cross entropy loss on codes that were passed in
+        # (training residual-VQ latents to match externally-provided indices)
 
         if return_loss:
             return quantize, calculate_ce_loss(indices)
@@ -1263,7 +1682,9 @@ class VectorQuantize(Module):
         loss = tensor(0., device = device, requires_grad = self.training)
 
         if self.training:
-            # calculate codebook diversity loss (negative of entropy) if needed
+            # codebook diversity loss: maximize the entropy of the average code
+            # distribution (encourages using all codes evenly) -> minimize its
+            # negative entropy
 
             if self.has_codebook_diversity_loss:
                 prob = (distances * self.codebook_diversity_temperature).softmax(dim = -1)
@@ -1272,7 +1693,8 @@ class VectorQuantize(Module):
 
                 loss = loss + codebook_diversity_loss * self.codebook_diversity_loss_weight
 
-            # commitment loss
+            # commitment loss: keep the encoder output close to its chosen code
+            # (the "commit" term of the VQ-VAE objective), MSE or cross-entropy
 
             if self.has_commitment_loss:
                 if self.commitment_use_cross_entropy_loss:
@@ -1309,6 +1731,9 @@ class VectorQuantize(Module):
 
                 loss = loss + commit_loss * self.commitment_weight
 
+            # orthogonal regularization: push codebook vectors apart to keep
+            # them distinct and improve utilization
+
             if self.has_codebook_orthogonal_loss:
                 codebook = self._codebook.embed
 
@@ -1321,6 +1746,8 @@ class VectorQuantize(Module):
 
                 num_codes = codebook.shape[-2]
 
+                # cap the number of codes used in the (O(n^2)) orthogonal loss
+                # by randomly subsampling, to bound compute on large codebooks
                 if exists(self.orthogonal_reg_max_codes) and num_codes > self.orthogonal_reg_max_codes:
                     rand_ids = torch.randperm(num_codes, device = device)[:self.orthogonal_reg_max_codes]
                     codebook = codebook[:, rand_ids]
@@ -1329,6 +1756,7 @@ class VectorQuantize(Module):
                 loss = loss + orthogonal_reg_loss * self.orthogonal_reg_weight
 
         # handle multi-headed quantized embeddings
+        # merge the per-head codes back into a single channel dimension
 
         if is_multiheaded:
             if self.separate_codebook_per_head:
@@ -1337,10 +1765,12 @@ class VectorQuantize(Module):
                 quantize = rearrange(quantize, '1 (b h) n d -> b n (h d)', h = heads)
 
         # project out
+        # (inverse of project_in, back to model dim; Identity if not projecting)
 
         quantize = self.project_out(quantize)
 
         # rearrange quantized embeddings
+        # restore the caller's original tensor layout (transpose / image / 3d)
 
         if need_transpose:
             quantize = rearrange(quantize, 'b n d -> b d n')
@@ -1355,6 +1785,8 @@ class VectorQuantize(Module):
             quantize = rearrange(quantize, 'b 1 d -> b d')
 
         # if masking, only return quantized for where mask has True
+        # padding positions get either zeros or the original input back, and
+        # their indices are set to -1
 
         if exists(mask):
             masked_out_value = orig_input
@@ -1376,9 +1808,11 @@ class VectorQuantize(Module):
                 -1
             )
 
+        # default return: (quantized vectors, code indices, scalar training loss)
         if not return_loss_breakdown:
             return quantize, embed_ind, loss
 
+        # optionally also return the itemized losses for logging
         loss_breakdown = LossBreakdown(commit_loss, codebook_diversity_loss, orthogonal_reg_loss, inplace_optimize_loss)
 
         return quantize, embed_ind, loss, loss_breakdown

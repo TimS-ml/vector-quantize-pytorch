@@ -1,9 +1,28 @@
 """
-Lookup Free Quantization
-Proposed in https://arxiv.org/abs/2310.05737
+Lookup Free Quantization (LFQ)
+Proposed in "Language Model Beats Diffusion: Tokenizer is Key to Visual
+Generation" (MagViT2) - https://arxiv.org/abs/2310.05737
 
 In the simplest setup, each dimension is quantized into {-1, 1}.
 An entropy penalty is used to encourage utilization.
+
+Idea
+----
+LFQ removes the explicit, learned VQ codebook entirely. Each of the
+`log2(codebook_size)` latent dimensions is quantized independently to a single
+sign bit via sign(x): x > 0 -> +scale, else -scale. Because every dimension is a
+binary decision, the implicit codebook is the set of all sign patterns:
+
+    codebook_size = 2 ** codebook_dim       (codebook_dim = log2(codebook_size))
+
+so the codebook is "lookup-free" - an index is just the bit-string of signs read
+as a binary number (weights = powers of two, held in `self.mask`). There is no
+nearest-neighbour search and no EMA codebook update. Gradients flow through the
+hard sign() via a straight-through estimator. Utilization is encouraged with two
+auxiliary terms:
+  - entropy loss = (mean per-sample entropy) - gamma * (batch/codebook entropy):
+    push each token to a confident code while keeping codes uniformly used.
+  - commitment loss = MSE(encoder output, quantized.detach()).
 """
 
 from math import log2, ceil
@@ -28,7 +47,9 @@ Return = namedtuple('Return', ['quantized', 'indices', 'entropy_aux_loss'])
 
 LossBreakdown = namedtuple('LossBreakdown', ['per_sample_entropy', 'batch_entropy', 'commitment'])
 
-# distributed helpers
+# ===================================
+# Distributed Helpers
+# ===================================
 
 @cache
 def is_distributed():
@@ -42,7 +63,9 @@ def maybe_distributed_mean(t):
     t = t / dist.get_world_size()
     return t
 
-# helper functions
+# ===================================
+# Helper Functions
+# ===================================
 
 def exists(v):
     return v is not None
@@ -65,15 +88,21 @@ def unpack_one(t, ps, pattern):
 def l2norm(t):
     return F.normalize(t, dim = -1)
 
-# entropy
+# ===================================
+# Entropy
+# ===================================
 
 def log(t, eps = 1e-5):
+    # clamped log to avoid log(0) = -inf for zero probabilities.
     return t.clamp(min = eps).log()
 
 def entropy(prob):
+    # Shannon entropy H(p) = -sum p*log p over the last (distribution) axis.
     return (-prob * log(prob)).sum(dim=-1)
 
-# cosine sim linear
+# ===================================
+# Cosine-Sim Linear (optional project-in)
+# ===================================
 
 class CosineSimLinear(Module):
     def __init__(
@@ -91,9 +120,48 @@ class CosineSimLinear(Module):
         w = F.normalize(self.weight, dim = 0)
         return (x @ w) * self.scale
 
-# class
+# ===================================
+# Main Class: LFQ
+# ===================================
 
 class LFQ(Module):
+    """
+    Lookup-Free Quantization module.
+
+    Purpose
+    -------
+    A vector quantizer with no learned/EMA codebook. Each latent dimension is
+    quantized to a single sign bit, so the implicit codebook is all `2 ** dim`
+    sign patterns and an index is the bit-string read as a binary integer.
+
+    Idea
+    ----
+    - quantize: q = sign(x) * codebook_scale (eq. 3 of the paper); STE in training.
+    - index: bits = (q > 0); index = sum(bit_i * 2^i) using `self.mask` (powers of 2).
+    - entropy loss: per-sample softmax over distances to the 2^dim codes; minimize
+      per-sample entropy (confident codes) while maximizing batch/codebook entropy
+      (uniform usage), combined as `per_sample_entropy - diversity_gamma * batch_entropy`.
+    - commitment loss: MSE(encoder output, quantized.detach()).
+
+    Key __init__ args
+    -----------------
+    - dim / codebook_size: provide one; codebook_size must be a power of 2 and
+      codebook_dim = log2(codebook_size). If only `dim` given, codebook_size = 2**dim.
+    - num_codebooks: independent LFQ codebooks applied in parallel.
+    - keep_num_codebooks_dim: keep explicit `c` axis on indices (forced True if >1 codebook).
+    - entropy_loss_weight / commitment_loss_weight: aux-loss scales.
+    - diversity_gamma: weight of the batch-entropy (diversity) term.
+    - frac_per_sample_entropy: use a random fraction of tokens for the per-sample
+      entropy (memory saver).
+    - codebook_scale: magnitude of the +/- code value (halved per layer in residual LFQ).
+    - spherical / soft_clamp_input_value / cosine_sim_project_in: optional variants.
+
+    Input / output
+    --------------
+    Input x: (b, n, d) or (b, d, ...) channel-first; d = log2(codebook_size)*num_codebooks
+    (or projected to it). Returns a namedtuple Return(quantized, indices, entropy_aux_loss),
+    optionally with a LossBreakdown.
+    """
     def __init__(
         self,
         *,
@@ -126,13 +194,16 @@ class LFQ(Module):
         assert exists(dim) or exists(codebook_size), 'either dim or codebook_size must be specified for LFQ'
         assert not exists(codebook_size) or log2(codebook_size).is_integer(), f'your codebook size must be a power of 2 for lookup free quantization (suggested {2 ** ceil(log2(codebook_size))})'
 
+        # implicit codebook size = 2 ** dim (since every dim is one sign bit).
         codebook_size = default(codebook_size, lambda: 2 ** dim)
         self.codebook_size = codebook_size
 
+        # codebook_dim = number of sign bits = log2(codebook_size).
         codebook_dim = int(log2(codebook_size))
-        codebook_dims = codebook_dim * num_codebooks
+        codebook_dims = codebook_dim * num_codebooks          # total quantized width across all codebooks
         dim = default(dim, codebook_dims)
 
+        # project in/out only when the feature dim differs from the quantized width.
         has_projections = default(has_projections, dim != codebook_dims)
 
         if cosine_sim_project_in:
@@ -203,6 +274,9 @@ class LFQ(Module):
 
         # for no auxiliary loss, during inference
 
+        # `mask` holds the per-bit place values (powers of two), MSB-first:
+        # e.g. codebook_dim=3 -> [4, 2, 1]. Used both to read bits -> index
+        # (dot with sign bits) and to decode index -> bits (bitwise AND).
         self.register_buffer('mask', 2 ** torch.arange(codebook_dim - 1, -1, -1))
         self.register_buffer('zero', torch.tensor(0.), persistent = False)
 
@@ -211,6 +285,10 @@ class LFQ(Module):
         self.force_quantization_f32 = force_quantization_f32
 
         # codes
+        # Precompute the full implicit codebook: enumerate all 2^dim indices,
+        # decode each into its sign-bit pattern (via bitwise AND with `mask`),
+        # then map bits {0,1} -> code values {-scale, +scale}. Used by the
+        # entropy aux loss (distances to every code). Never trained.
 
         all_codes = torch.arange(codebook_size)
         bits = ((all_codes[..., None].int() & self.mask) != 0).float()
@@ -219,17 +297,27 @@ class LFQ(Module):
         self.register_buffer('codebook', codebook.float(), persistent = False)
 
     def bits_to_codes(self, bits):
+        # map bit in {0, 1} -> {-codebook_scale, +codebook_scale}.
         return bits * self.codebook_scale * 2 - self.codebook_scale
 
     @property
     def dtype(self):
         return self.codebook.dtype
 
+    # ===================================
+    # Index -> Codes
+    # ===================================
+
     def indices_to_codes(
         self,
         indices,
         project_out = True
     ):
+        """
+        Decode integer codebook indices back to (optionally projected) code
+        vectors. Each index is split into its bits via `mask` (bitwise AND),
+        bits map to +/- codebook_scale, and the spatial layout is restored.
+        """
         is_img_or_video = indices.ndim >= (3 + int(self.keep_num_codebooks_dim))
         should_transpose = default(self.channel_first, is_img_or_video)
 
@@ -237,6 +325,8 @@ class LFQ(Module):
             indices = rearrange(indices, '... -> ... 1')
 
         # indices to codes, which are bits of either -1 or 1
+        # AND each index against the power-of-two place values to recover bits;
+        # nonzero -> bit 1. Adds a trailing axis so `mask` broadcasts over dims.
 
         bits = ((indices[..., None].int() & self.mask) != 0).to(self.dtype)
 
@@ -262,6 +352,10 @@ class LFQ(Module):
 
         return codes
 
+    # ===================================
+    # Forward
+    # ===================================
+
     def forward(
         self,
         x,
@@ -275,6 +369,27 @@ class LFQ(Module):
         n - sequence (or flattened spatial dimensions)
         d - feature dimension, which is also log2(codebook size)
         c - number of codebook dim
+
+        Args
+        ----
+        inv_temperature: inverse softmax temperature for the entropy-loss
+            probabilities (higher => sharper, more peaked assignments).
+        mask: optional boolean token mask; entropy/commitment losses ignore
+            masked-out positions.
+
+        Step-by-step
+        ------------
+        1. (img/video or channel_first) channels last: (b, d, ...) -> (b, n, d).
+        2. project_in -> (b, n, c*d); optional soft-clamp of inputs.
+        3. split codebooks 'b n (c d) -> b n c d'; optional l2norm (spherical/BSQ).
+        4. quantize: q = sign(x) * codebook_scale (eq. 3).
+        5. indices: bits=(q>0); index = sum(bit_i * 2^i) via `mask` -> (b, n, c).
+        6. straight-through: x = x + (q - x).detach() in training, else x = q.
+        7. (training) entropy aux loss: softmax(-distance * inv_temperature) over
+           the 2^dim codes -> per_sample_entropy - diversity_gamma * batch_entropy.
+        8. (training) commitment loss = MSE(encoder out, q.detach()).
+        9. merge codebooks, project_out, restore layout, squeeze codebook axis.
+        Returns Return(quantized, indices, aux_loss) [+ LossBreakdown].
         """
 
         is_img_or_video = x.ndim >= 4
@@ -291,6 +406,7 @@ class LFQ(Module):
         x = self.project_in(x)
 
         # maybe soft clamp
+        # smoothly bound the input to [-clamp_value, clamp_value] via tanh.
 
         if exists(self.soft_clamp_input_value):
             clamp_value = self.soft_clamp_input_value
@@ -320,13 +436,16 @@ class LFQ(Module):
                 x = x.float()
 
             # quantize by eq 3.
+            # hard sign quantization: each dim -> +scale if x>0 else -scale.
 
-            original_input = x
+            original_input = x   # keep pre-quantization input for commitment / entropy losses
 
             codebook_value = torch.ones_like(x) * self.codebook_scale
             quantized = torch.where(x > 0, codebook_value, -codebook_value)
 
             # calculate indices
+            # treat positive dims as bit 1, weight by powers of two (`mask`), and
+            # sum across the `d` bits -> a single integer index per codebook.
 
             indices = reduce((quantized > 0).int() * self.mask.int(), 'b n c d -> b n c', 'sum')
 
@@ -335,6 +454,8 @@ class LFQ(Module):
             quantized = self.maybe_l2norm(quantized)
 
             # use straight-through gradients (optionally with custom activation fn) if training
+            # forward value == quantized, backward gradient flows to x as identity
+            # (STE), since (quantized - x).detach() contributes no gradient.
 
             if self.training:
                 x = self.activation(x)
@@ -364,6 +485,8 @@ class LFQ(Module):
 
                 if self.frac_per_sample_entropy < 1.:
                     # account for mask
+                    # randomly keep only a fraction of tokens (argsort of noise =
+                    # a cheap random permutation) to bound entropy-loss memory.
 
                     num_tokens = input_for_entropy.size(0)
                     num_sampled_tokens = int(num_tokens * self.frac_per_sample_entropy)
@@ -371,8 +494,11 @@ class LFQ(Module):
 
                     sampled_input = input_for_entropy[rand_mask]
 
+                    # -2 * <x, code> equals squared Euclidean distance up to terms
+                    # constant in the code (||x||, ||code|| fixed), so it ranks codes identically.
                     sampled_distance = -2 * einsum('... i d, j d -> ... i j', sampled_input, codebook)
 
+                    # softmax(-distance * inv_temperature): soft assignment of each token to the 2^dim codes.
                     sampled_prob = (-sampled_distance * inv_temperature).softmax(dim = -1)
 
                     per_sample_probs = sampled_prob
@@ -386,20 +512,25 @@ class LFQ(Module):
                     per_sample_probs = prob
 
                 # calculate per sample entropy
+                # H of each token's code distribution, averaged: low => confident assignments.
 
                 per_sample_entropy = entropy(per_sample_probs).mean()
 
                 # distribution over all available tokens in the batch
+                # average assignment distribution across tokens (and ranks, if distributed).
 
                 avg_prob = reduce(per_sample_probs, '... c d -> c d', 'mean')
 
                 avg_prob = maybe_distributed_mean(avg_prob)
 
+                # entropy of the mean distribution: high => codes used uniformly (good utilization).
                 codebook_entropy = entropy(avg_prob).mean()
 
                 # 1. entropy will be nudged to be low for each code, to encourage the network to output confident predictions
                 # 2. codebook entropy will be nudged to be high, to encourage all codes to be uniformly used within the batch
 
+                # minimize per-sample entropy (confidence) while maximizing batch
+                # entropy (diversity); the subtraction encodes the trade-off.
                 entropy_aux_loss = per_sample_entropy - self.diversity_gamma * codebook_entropy
             else:
                 # if not training, just return dummy 0
@@ -411,6 +542,8 @@ class LFQ(Module):
                 entropy_aux_loss = F.softplus(entropy_aux_loss + self.entropy_loss_offset)
 
             # commit loss
+            # pull the (pre-quantization) encoder output toward its quantized code,
+            # detaching the code so only the encoder is pushed (commitment).
 
             if self.training and self.commitment_loss_weight > 0.:
 
@@ -455,6 +588,7 @@ class LFQ(Module):
             indices = rearrange(indices, '... 1 -> ...')
 
         # complete aux loss
+        # weighted sum of the entropy and commitment terms returned for backprop.
 
         aux_loss = entropy_aux_loss * self.entropy_loss_weight + commit_loss * self.commitment_loss_weight
 
